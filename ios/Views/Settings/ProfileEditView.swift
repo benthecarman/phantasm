@@ -190,7 +190,9 @@ struct ProfileEditView: View {
                 if let existing, token.isEmpty {
                     token = env.keychain.token(for: existing.id) ?? ""
                 }
-                if canLoadModels {
+                // A pairing link can come from anyone, so do not contact its server
+                // before the user has seen the address.
+                if pairing == nil, canLoadModels {
                     Task { await loadModels() }
                 }
             }

@@ -104,7 +104,11 @@ private struct PhantasmInlineMathProvider: InlineImageProvider {
         guard url.scheme == "phantasm-math",
               let index = Int(url.host ?? ""),
               let expression = expressions[index] else {
-            return try await DefaultInlineImageProvider.default.image(with: url, label: label)
+            // Never load another URL: the model can put chat text in it, and the
+            // phone would send it with no tap. `PhantasmImageProvider` has the
+            // same rule for images that stand alone. Do not throw: MarkdownUI
+            // then drops every formula in the paragraph too.
+            return Image(systemName: "photo")
         }
 
         return try await MainActor.run {
