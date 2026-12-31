@@ -73,11 +73,13 @@ pub async fn run(
 }
 
 async fn github(cfg: &Config, http: &reqwest::Client, args: &GitHubArgs) -> Result<String, String> {
-    match args.operation {
+    let text = match args.operation {
         GitHubOperation::SearchRepositories => search_repositories(cfg, http, args).await,
         GitHubOperation::SearchCode => search_code(cfg, http, args).await,
         GitHubOperation::GetFile => get_file(cfg, http, args).await,
-    }
+    }?;
+    // Anyone can write a repository, so its text gets the same warning as a web page.
+    Ok(crate::tools::web_search::frame_untrusted(&text))
 }
 
 async fn search_repositories(
@@ -152,6 +154,14 @@ fn github_get(cfg: &Config, http: &reqwest::Client, url: Url) -> reqwest::Reques
 }
 
 fn repo_content_url(base: &Url, owner: &str, repo: &str, path: &str) -> Result<Url, String> {
+    // The parser drops tabs and newlines after it looks for `..`, so a name
+    // that holds them could still climb out of the repository.
+    if [owner, repo, path]
+        .iter()
+        .any(|s| s.contains(char::is_control))
+    {
+        return Err("owner, repo and path must not contain control characters".into());
+    }
     // Push segments onto the base's existing path (preserving any prefix like
     // a GHE /api/v3), rather than resetting to the origin with `join("/")`.
     let mut url = base.clone();
@@ -269,6 +279,14 @@ mod tests {
             url.as_str(),
             "https://api.github.com/repos/openai/codex/contents/a%20path/file.rs"
         );
+    }
+
+    #[test]
+    fn content_url_stays_in_the_repository() {
+        let base = Url::parse("https://api.github.com").unwrap();
+        let url = repo_content_url(&base, "o", "r", "../../x").unwrap();
+        assert_eq!(url.path(), "/repos/o/r/contents/x");
+        assert!(repo_content_url(&base, "o", "r", ".\t./x").is_err());
     }
 
     #[test]

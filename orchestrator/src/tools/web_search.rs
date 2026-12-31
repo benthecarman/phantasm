@@ -211,7 +211,12 @@ async fn do_search(
         .timeout(SEARCH_REQUEST_TIMEOUT)
         .send()
         .await
-        .map_err(|e| format!("backend unreachable: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "backend unreachable: {}",
+                crate::tools::http_util::redact_reqwest_err(e)
+            )
+        })?;
 
     if !resp.status().is_success() {
         return Err(format!("Brave returned {}", resp.status()));

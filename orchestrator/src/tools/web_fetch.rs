@@ -19,6 +19,7 @@ use crate::net_guard;
 use crate::openai::types::ToolCall;
 use crate::orchestrator::tools::{tool_envelope, ToolOutcome, TurnContext};
 use crate::orchestrator::TurnEvent;
+use crate::tools::http_util::redact_reqwest_err;
 use crate::tools::web_search::html_to_text;
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -71,7 +72,7 @@ async fn fetch(cfg: &Config, args: &WebFetchArgs, ctx: &TurnContext) -> Result<S
         .ok()
         .and_then(|c| c.pages.get(&cache_key).cloned())
     {
-        return hit.ok_or_else(|| format!("previous fetch failed for {cache_key}"));
+        return hit.ok_or_else(|| "previous fetch of this URL failed".to_string());
     }
 
     let cap = args
@@ -86,12 +87,13 @@ async fn fetch(cfg: &Config, args: &WebFetchArgs, ctx: &TurnContext) -> Result<S
         .header(reqwest::header::USER_AGENT, &cfg.tool_user_agent)
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(redact_reqwest_err)?;
 
     if !resp.status().is_success() {
         let status = resp.status();
         cache_page(ctx, &cache_key, None);
-        return Err(format!("HTTP {status} fetching {cache_key}"));
+        // Errors reach the log, and the URL can hold chat text.
+        return Err(format!("HTTP {status}"));
     }
     if let Some(len) = resp.content_length() {
         if len as usize > body_cap {
@@ -110,7 +112,7 @@ async fn fetch(cfg: &Config, args: &WebFetchArgs, ctx: &TurnContext) -> Result<S
     let mut bytes = Vec::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| e.to_string())?;
+        let chunk = chunk.map_err(redact_reqwest_err)?;
         if bytes.len() + chunk.len() > body_cap {
             cache_page(ctx, &cache_key, None);
             return Err(format!("response exceeds {body_cap} byte cap"));

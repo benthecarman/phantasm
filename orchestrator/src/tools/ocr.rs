@@ -78,6 +78,12 @@ async fn ocr(cfg: &Config, args: &OcrArgs, ctx: &TurnContext) -> Result<String, 
         ));
     }
 
+    // Tesseract reads anything that is not an image as a list of file names to
+    // open, so the model could have it read local files.
+    if crate::images::recognized_image_type(&bytes).is_none() {
+        return Err("not a PNG, JPEG, GIF or WebP image".into());
+    }
+
     let mut temp = Builder::new()
         .prefix("phantasm_ocr_")
         .suffix(".png")
@@ -112,7 +118,9 @@ async fn ocr(cfg: &Config, args: &OcrArgs, ctx: &TurnContext) -> Result<String, 
         .chars()
         .take(cfg.ocr_context_chars)
         .collect::<String>();
-    Ok(format!("OCR result:\n{text}"))
+    Ok(crate::tools::web_search::frame_untrusted(&format!(
+        "OCR result:\n{text}"
+    )))
 }
 
 fn validate_language(language: &str) -> Result<(), String> {

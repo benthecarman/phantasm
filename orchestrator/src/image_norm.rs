@@ -37,6 +37,7 @@ use crate::error::AppError;
 use crate::images::{recognized_image_type, sniff_content_type, BlobStore};
 use crate::net_guard;
 use crate::openai::types::{extract_store_ids, ChatMessage, ContentPart, MessageContent};
+use crate::tools::http_util::redact_reqwest_err;
 
 const UNSUPPORTED: &str = "attached content is not a supported image (png/jpeg/gif/webp)";
 
@@ -346,11 +347,12 @@ async fn fetch_remote(url_str: &str, cfg: &Config) -> Result<Vec<u8>, AppError> 
         net_guard::pinned_client(&target, Duration::from_millis(cfg.image_fetch_timeout_ms))
             .map_err(AppError::Internal)?;
 
-    let resp = client
-        .get(target.url.clone())
-        .send()
-        .await
-        .map_err(|e| AppError::BadRequest(format!("failed to fetch image URL: {e}")))?;
+    let resp = client.get(target.url.clone()).send().await.map_err(|e| {
+        AppError::BadRequest(format!(
+            "failed to fetch image URL: {}",
+            redact_reqwest_err(e)
+        ))
+    })?;
     if !resp.status().is_success() {
         return Err(AppError::BadRequest(format!(
             "image URL returned status {}",
@@ -368,8 +370,12 @@ async fn fetch_remote(url_str: &str, cfg: &Config) -> Result<Vec<u8>, AppError> 
     let mut stream = resp.bytes_stream();
     let mut buf = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk =
-            chunk.map_err(|e| AppError::BadRequest(format!("error reading image body: {e}")))?;
+        let chunk = chunk.map_err(|e| {
+            AppError::BadRequest(format!(
+                "error reading image body: {}",
+                redact_reqwest_err(e)
+            ))
+        })?;
         if buf.len() + chunk.len() > cap {
             return Err(AppError::PayloadTooLarge(
                 "remote image exceeds the per-image cap".into(),
