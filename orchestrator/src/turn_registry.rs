@@ -211,6 +211,8 @@ impl BufferBudget {
         }
     }
 
+    // Its new name, `try_update`, is not in the Rust version of the Dockerfile.
+    #[allow(deprecated)]
     fn try_reserve(&self, bytes: usize) -> bool {
         self.used
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {

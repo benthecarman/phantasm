@@ -401,6 +401,157 @@ fn strip_data_uri(url: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCall {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(rename = "type", default = "default_tool_type")]
+    pub kind: String,
+    pub function: FunctionCall,
+}
+
+fn default_tool_type() -> String {
+    "function".to_string()
+}
+
+/// Mint a synthetic tool-call id in the OpenAI style. Used wherever an
+/// upstream supplies calls without ids (native Ollama, XML fallback, SSE
+/// deltas missing them) so downstream correlation always has one, in one
+/// consistent format.
+pub(crate) fn mint_call_id() -> String {
+    format!("call_{}", uuid::Uuid::new_v4().simple())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionCall {
+    pub name: String,
+    /// OpenAI sends arguments as a JSON-encoded *string*; Ollama sends an object.
+    /// `RawArguments` normalizes both.
+    pub arguments: RawArguments,
+}
+
+/// Tool-call arguments, tolerant of both the OpenAI (stringified JSON) and
+/// Ollama-native (JSON object) encodings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RawArguments {
+    Str(String),
+    Obj(Value),
+}
+
+impl RawArguments {
+    /// Parse the arguments into a concrete type.
+    pub fn parse<T: for<'de> Deserialize<'de>>(&self) -> Result<T, serde_json::Error> {
+        match self {
+            RawArguments::Str(s) => serde_json::from_str(s),
+            RawArguments::Obj(v) => serde_json::from_value(v.clone()),
+        }
+    }
+
+    /// Render the arguments as the JSON-encoded *string* the OpenAI wire format
+    /// uses for `tool_calls[].function.arguments` (both in streaming deltas and
+    /// the non-streaming message), regardless of how they arrived.
+    pub fn to_json_string(&self) -> String {
+        match self {
+            RawArguments::Str(s) => s.clone(),
+            RawArguments::Obj(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
+        }
+    }
+}
+
+// ---- Streaming chunk emitted to the client ----
+
+/// One `chat.completion.chunk` SSE event. The `x_` fields are additive and
+/// non-standard (spec §2.3): strict OpenAI clients ignore them, while our app
+/// reads progress and authoritative generation throughput.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatChunk {
+    pub id: String,
+    pub object: &'static str,
+    pub created: i64,
+    pub model: String,
+    pub choices: Vec<ChunkChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x_progress: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x_tokens_per_second: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChunkChoice {
+    pub index: u32,
+    pub delta: Delta,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Delta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    /// Streamed model reasoning. Serialized as `reasoning_content` to match the
+    /// de-facto OpenAI-compat convention (DeepSeek/vLLM/OpenRouter), so any
+    /// standard client that understands reasoning renders it — not just our app.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    /// Forwarded app-hosted tool calls (standard OpenAI streaming shape). Present
+    /// only on the chunk that hands a tool call back to the app to execute.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<DeltaToolCall>>,
+}
+
+impl Delta {
+    pub fn role(role: impl Into<String>) -> Self {
+        Delta {
+            role: Some(role.into()),
+            ..Default::default()
+        }
+    }
+
+    pub fn content(content: impl Into<String>) -> Self {
+        Delta {
+            content: Some(content.into()),
+            ..Default::default()
+        }
+    }
+
+    pub fn reasoning(reasoning: impl Into<String>) -> Self {
+        Delta {
+            reasoning_content: Some(reasoning.into()),
+            ..Default::default()
+        }
+    }
+
+    pub fn tool_calls(calls: Vec<DeltaToolCall>) -> Self {
+        Delta {
+            tool_calls: Some(calls),
+            ..Default::default()
+        }
+    }
+}
+
+/// One entry of a streaming `delta.tool_calls` array (OpenAI shape). `arguments`
+/// is a JSON-encoded *string*, not an object.
+#[derive(Debug, Clone, Serialize)]
+pub struct DeltaToolCall {
+    pub index: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub function: DeltaFunctionCall,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeltaFunctionCall {
+    pub name: String,
+    pub arguments: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,155 +750,4 @@ mod tests {
             .image_payloads()
             .is_empty());
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolCall {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    #[serde(rename = "type", default = "default_tool_type")]
-    pub kind: String,
-    pub function: FunctionCall,
-}
-
-fn default_tool_type() -> String {
-    "function".to_string()
-}
-
-/// Mint a synthetic tool-call id in the OpenAI style. Used wherever an
-/// upstream supplies calls without ids (native Ollama, XML fallback, SSE
-/// deltas missing them) so downstream correlation always has one, in one
-/// consistent format.
-pub(crate) fn mint_call_id() -> String {
-    format!("call_{}", uuid::Uuid::new_v4().simple())
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FunctionCall {
-    pub name: String,
-    /// OpenAI sends arguments as a JSON-encoded *string*; Ollama sends an object.
-    /// `RawArguments` normalizes both.
-    pub arguments: RawArguments,
-}
-
-/// Tool-call arguments, tolerant of both the OpenAI (stringified JSON) and
-/// Ollama-native (JSON object) encodings.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum RawArguments {
-    Str(String),
-    Obj(Value),
-}
-
-impl RawArguments {
-    /// Parse the arguments into a concrete type.
-    pub fn parse<T: for<'de> Deserialize<'de>>(&self) -> Result<T, serde_json::Error> {
-        match self {
-            RawArguments::Str(s) => serde_json::from_str(s),
-            RawArguments::Obj(v) => serde_json::from_value(v.clone()),
-        }
-    }
-
-    /// Render the arguments as the JSON-encoded *string* the OpenAI wire format
-    /// uses for `tool_calls[].function.arguments` (both in streaming deltas and
-    /// the non-streaming message), regardless of how they arrived.
-    pub fn to_json_string(&self) -> String {
-        match self {
-            RawArguments::Str(s) => s.clone(),
-            RawArguments::Obj(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
-        }
-    }
-}
-
-// ---- Streaming chunk emitted to the client ----
-
-/// One `chat.completion.chunk` SSE event. The `x_` fields are additive and
-/// non-standard (spec §2.3): strict OpenAI clients ignore them, while our app
-/// reads progress and authoritative generation throughput.
-#[derive(Debug, Clone, Serialize)]
-pub struct ChatChunk {
-    pub id: String,
-    pub object: &'static str,
-    pub created: i64,
-    pub model: String,
-    pub choices: Vec<ChunkChoice>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub x_status: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub x_progress: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub x_tokens_per_second: Option<f64>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ChunkChoice {
-    pub index: u32,
-    pub delta: Delta,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub finish_reason: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct Delta {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
-    /// Streamed model reasoning. Serialized as `reasoning_content` to match the
-    /// de-facto OpenAI-compat convention (DeepSeek/vLLM/OpenRouter), so any
-    /// standard client that understands reasoning renders it — not just our app.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning_content: Option<String>,
-    /// Forwarded app-hosted tool calls (standard OpenAI streaming shape). Present
-    /// only on the chunk that hands a tool call back to the app to execute.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_calls: Option<Vec<DeltaToolCall>>,
-}
-
-impl Delta {
-    pub fn role(role: impl Into<String>) -> Self {
-        Delta {
-            role: Some(role.into()),
-            ..Default::default()
-        }
-    }
-
-    pub fn content(content: impl Into<String>) -> Self {
-        Delta {
-            content: Some(content.into()),
-            ..Default::default()
-        }
-    }
-
-    pub fn reasoning(reasoning: impl Into<String>) -> Self {
-        Delta {
-            reasoning_content: Some(reasoning.into()),
-            ..Default::default()
-        }
-    }
-
-    pub fn tool_calls(calls: Vec<DeltaToolCall>) -> Self {
-        Delta {
-            tool_calls: Some(calls),
-            ..Default::default()
-        }
-    }
-}
-
-/// One entry of a streaming `delta.tool_calls` array (OpenAI shape). `arguments`
-/// is a JSON-encoded *string*, not an object.
-#[derive(Debug, Clone, Serialize)]
-pub struct DeltaToolCall {
-    pub index: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    #[serde(rename = "type")]
-    pub kind: &'static str,
-    pub function: DeltaFunctionCall,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DeltaFunctionCall {
-    pub name: String,
-    pub arguments: String,
 }
